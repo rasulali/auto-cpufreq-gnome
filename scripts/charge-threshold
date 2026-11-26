@@ -1,0 +1,158 @@
+#!/bin/sh
+set -eu
+
+PATH=/run/current-system/sw/bin:/run/wrappers/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+STATE_FILE=/var/lib/cpu-governor-switcher/start-thresholds
+
+fail() {
+    printf '%s\n' "$1" >&2
+    exit 1
+}
+
+valid_charge_value() {
+    case "$1" in
+        50|51|52|53|54|55|56|57|58|59|60|61|62|63|64|65|66|67|68|69|70|71|72|73|74|75|76|77|78|79|80|100) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+find_threshold_file() {
+    for battery in /sys/class/power_supply/BAT*; do
+        [ -d "$battery" ] || continue
+        if [ -f "$battery/charge_control_end_threshold" ]; then
+            printf '%s\n' "$battery/charge_control_end_threshold"
+            return 0
+        fi
+        if [ -f "$battery/charge_stop_threshold" ]; then
+            printf '%s\n' "$battery/charge_stop_threshold"
+            return 0
+        fi
+    done
+    return 1
+}
+
+find_end_threshold_file() {
+    find_battery=$1
+    if [ -f "$find_battery/charge_control_end_threshold" ]; then
+        printf '%s\n' "$find_battery/charge_control_end_threshold"
+    elif [ -f "$find_battery/charge_stop_threshold" ]; then
+        printf '%s\n' "$find_battery/charge_stop_threshold"
+    fi
+}
+
+find_start_threshold_file() {
+    find_battery=$1
+    if [ -f "$find_battery/charge_control_start_threshold" ]; then
+        printf '%s\n' "$find_battery/charge_control_start_threshold"
+    elif [ -f "$find_battery/charge_start_threshold" ]; then
+        printf '%s\n' "$find_battery/charge_start_threshold"
+    fi
+}
+
+saved_start_threshold() {
+    requested_battery=$1
+    saved_value=
+    if [ -r "$STATE_FILE" ]; then
+        while IFS=' ' read -r saved_battery saved_start; do
+            if [ "$saved_battery" = "$requested_battery" ]; then
+                saved_value=$saved_start
+            fi
+        done < "$STATE_FILE"
+    fi
+    printf '%s' "$saved_value"
+}
+
+save_start_thresholds() {
+    [ -e "$STATE_FILE" ] || fail "Charge threshold state was not initialized by setup."
+    for battery in /sys/class/power_supply/BAT*; do
+        [ -d "$battery" ] || continue
+        start_file=$(find_start_threshold_file "$battery")
+        [ -n "$start_file" ] || continue
+        battery_name=${battery##*/}
+        saved=$(saved_start_threshold "$battery_name")
+        [ -z "$saved" ] || continue
+        original=$(cat "$start_file") || fail "Could not read the current charge start threshold."
+        case "$original" in *[!0-9]*|'') fail "Invalid current charge start threshold." ;; esac
+        printf '%s %s\n' "$battery_name" "$original" >> "$STATE_FILE"
+    done
+}
+
+write_threshold() {
+    write_value=$1
+    write_file=$2
+    printf '%s\n' "$write_value" > "$write_file" || fail "The battery rejected threshold $write_value."
+}
+
+read_status() {
+    threshold_file=$(find_threshold_file) || fail "No supported battery charge threshold was found."
+    threshold=$(cat "$threshold_file") || fail "Could not read battery charge threshold."
+    plugged=false
+    for supply in /sys/class/power_supply/*; do
+        [ -d "$supply" ] || continue
+        case "$supply" in */BAT*) continue ;; esac
+        [ -r "$supply/online" ] || continue
+        online=$(cat "$supply/online" 2>/dev/null || true)
+        if [ "$online" = 1 ]; then
+            plugged=true
+            break
+        fi
+    done
+    printf '{"threshold":%s,"plugged":%s}\n' "$threshold" "$plugged"
+}
+
+set_charge_threshold() {
+    value=$1
+    valid_charge_value "$value" || fail "Charge threshold must be from 50 to 80, or 100 to disable it."
+    found=false
+    if [ "$value" = 100 ]; then
+        for battery in /sys/class/power_supply/BAT*; do
+            [ -d "$battery" ] || continue
+            end_file=$(find_end_threshold_file "$battery")
+            [ -n "$end_file" ] || continue
+            write_threshold 100 "$end_file"
+            start_file=$(find_start_threshold_file "$battery")
+            if [ -n "$start_file" ]; then
+                battery_name=${battery##*/}
+                original=$(saved_start_threshold "$battery_name")
+                if [ -n "$original" ]; then
+                    write_threshold "$original" "$start_file"
+                fi
+            fi
+            found=true
+        done
+        [ "$found" = true ] || fail "No supported battery charge threshold was found."
+        : > "$STATE_FILE"
+        return 0
+    fi
+
+    save_start_thresholds
+    target_start=$((value - 5))
+    for battery in /sys/class/power_supply/BAT*; do
+        [ -d "$battery" ] || continue
+        end_file=$(find_end_threshold_file "$battery")
+        [ -n "$end_file" ] || continue
+        start_file=$(find_start_threshold_file "$battery")
+        if [ -n "$start_file" ]; then
+            current_end=$(cat "$end_file") || fail "Could not read the current charge end threshold."
+            case "$current_end" in *[!0-9]*|'') fail "Invalid current charge end threshold." ;; esac
+            if [ "$value" -lt "$current_end" ]; then
+                write_threshold "$target_start" "$start_file"
+                write_threshold "$value" "$end_file"
+            else
+                write_threshold "$value" "$end_file"
+                write_threshold "$target_start" "$start_file"
+            fi
+        else
+            write_threshold "$value" "$end_file"
+        fi
+        found=true
+    done
+    [ "$found" = true ] || fail "No supported battery charge threshold was found."
+}
+
+case "$#:$1" in
+    1:charge-status) read_status ;;
+    2:charge-set) set_charge_threshold "$2" ;;
+    *) fail "Unsupported charge threshold action." ;;
+esac

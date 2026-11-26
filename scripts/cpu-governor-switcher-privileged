@@ -1,0 +1,104 @@
+#!/bin/sh
+set -eu
+
+PATH=/run/current-system/sw/bin:/run/wrappers/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+
+HELPER=/usr/local/libexec/cpu-governor-switcher-privileged
+HELPER_VERSION_MARKER=/usr/local/libexec/cpu-governor-switcher-helper.v4
+POLKIT_RULE=/etc/polkit-1/rules.d/49-cpu-governor-switcher.rules
+UDEV_RULE=/usr/local/lib/udev/rules.d/99-cpu-governor-switcher-charge.rules
+STATE_DIR=/var/lib/cpu-governor-switcher
+STATE_FILE=$STATE_DIR/start-thresholds
+
+fail() {
+    printf '%s\n' "$1" >&2
+    exit 1
+}
+
+set_governor() {
+    case "$1" in
+        default) set -- --force=reset ;;
+        powersave) set -- --force=powersave ;;
+        performance) set -- --force=performance ;;
+        *) fail "Unsupported CPU mode." ;;
+    esac
+    executable=$(command -v auto-cpufreq) || fail "auto-cpufreq was not found in the system executable paths."
+    exec "$executable" "$@"
+}
+
+setup_permissions() {
+    [ "$(id -u)" -eq 0 ] || fail "Permission setup must run through pkexec or sudo."
+    [ "$(readlink -f -- "$0")" != "$HELPER" ] || fail "Setup must run from the extension's bundled helper."
+
+    if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ]; then
+        user_name=$SUDO_USER
+    elif [ -n "${PKEXEC_UID:-}" ]; then
+        user_name=$(id -nu "$PKEXEC_UID")
+    else
+        fail "Could not identify the desktop user."
+    fi
+    case "$user_name" in *[!a-zA-Z0-9_.-]*|'') fail "Unexpected account name." ;; esac
+
+    if [ "$#" -eq 3 ]; then
+        [ "$2" = governor ] || fail "Unsupported setup action."
+        case "$3" in default|powersave|performance) ;; *) fail "Unsupported CPU mode." ;; esac
+    elif [ "$#" -ne 1 ]; then
+        fail "Unsupported setup action."
+    fi
+
+    user_uid=$(id -u "$user_name")
+    user_gid=$(id -g "$user_name")
+    chown_command=$(command -v chown)
+    chmod_command=$(command -v chmod)
+    install -d -o root -g root -m 0755 \
+        /usr/local/libexec /usr/local/lib/udev/rules.d /etc/polkit-1/rules.d "$STATE_DIR"
+
+    # Preserve an existing saved charging start threshold across upgrades.
+    if [ ! -e "$STATE_FILE" ]; then
+        install -o "$user_uid" -g "$user_gid" -m 0600 /dev/null "$STATE_FILE"
+    else
+        chown "$user_uid:$user_gid" "$STATE_FILE"
+        chmod 0600 "$STATE_FILE"
+    fi
+
+    install -o root -g root -m 0755 "$0" "$HELPER"
+    printf '%s\n' \
+        'polkit.addRule(function(action, subject) {' \
+        '    if (action.id === "org.freedesktop.policykit.exec" &&' \
+        "        action.lookup(\"program\") === \"$HELPER\" &&" \
+        "        subject.user === \"$user_name\") {" \
+        '        return polkit.Result.YES;' \
+        '    }' \
+        '});' > "$POLKIT_RULE"
+    chown root:root "$POLKIT_RULE"
+    chmod 0644 "$POLKIT_RULE"
+
+    : > "$UDEV_RULE"
+    for attribute in charge_control_end_threshold charge_stop_threshold \
+                     charge_control_start_threshold charge_start_threshold; do
+        printf 'ACTION=="add", SUBSYSTEM=="power_supply", KERNEL=="BAT*", ATTR{%s}=="*", RUN+="%s %s /sys%%p/%s", RUN+="%s 0600 /sys%%p/%s"\n' \
+            "$attribute" "$chown_command" "$user_uid" "$attribute" \
+            "$chmod_command" "$attribute" >> "$UDEV_RULE"
+    done
+    chown root:root "$UDEV_RULE"
+    chmod 0644 "$UDEV_RULE"
+    udevadm control --reload-rules
+    udevadm trigger --action=add --subsystem-match=power_supply --sysname-match='BAT*'
+    udevadm settle --timeout=10
+
+    printf '4\n' > "$HELPER_VERSION_MARKER"
+    chown root:root "$HELPER_VERSION_MARKER"
+    chmod 0444 "$HELPER_VERSION_MARKER"
+
+    if [ "$#" -eq 3 ]; then
+        exec "$HELPER" "$2" "$3"
+    fi
+    echo "Installed CPU governor and battery threshold permissions for $user_name."
+}
+
+case "$#:$1" in
+    1:setup|3:setup) setup_permissions "$@" ;;
+    2:governor) set_governor "$2" ;;
+    *) fail "Unsupported privileged action." ;;
+esac

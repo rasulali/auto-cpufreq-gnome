@@ -1,40 +1,16 @@
-# Auto-cpufreq Switcher
+# Auto-cpufreq GNOME
 
-A Gnome-shell extension to manually switch [Auto-cpufreq](https://github.com/AdnanHodzic/auto-cpufreq) governor. Note that your password will be requested as auto-cpufreq commands are run with `sudo`.
+A GNOME Shell Quick Settings extension for changing auto-cpufreq modes and setting a supported laptop battery charge limit.
 
-Currently tested on Arch / Gnome 48 to 51 / Wayland
-auto-cpufreq v2.6.0
+## Features
 
-Only supports default modes :
-- Balanced
-- Powersaver
-- Performance
+- Switch between Balanced, Powersave, and Performance modes.
+- Set a battery charge limit to 50%, 80%, or Off.
+- Show charge status when the battery supports charge thresholds.
+- Install the required system permissions on first use through administrator authentication.
 
-![screenshot example](./img/screenshot.png)
-
-## Installation
-
-### Gnome extension store
-
-- Download from the extension
-
- [<img alt="EGO page" height="70" src="https://raw.githubusercontent.com/andyholmes/gnome-shell-extensions-badge/master/get-it-on-ego.svg?sanitize=true">](https://extensions.gnome.org/extension/8320/auto-cpufreq-switcher/)
-
-### Using release package
-
-- Donwload zip file form [the latest release](https://github.com/EBendinelli/auto-cpufreq-switcher/releases)
-- Install with `gnome-extensions install ~/Download/auto-cpufreq-switcher@ebdendinelli.github.io.zip`
-- Enable with `gnome-extensions enable auto-cpufreq-switcher@ebdendinelli.github.io.zip`
-
-### Using Git Clone
-- Install [auto-cpufreq](https://github.com/AdnanHodzic/auto-cpufreq)
-- Clone this repo `git clone https://github.com/EBendinelli/auto-cpufreq-switcher.git`
-- Copy 
-    ```bash
-    cp -rf auto-cpufreq-switcher ~/.local/share/gnome-shell/extensions/auto-cpufreq-switcher@ebdendinelli.github.io
-    ```
-- Enable extension: `gnome-extensions enable auto-cpufreq-switcher@ebdendinelli.github.io`
+Charge controls require `charge_control_end_threshold` or `charge_stop_threshold` in the battery's sysfs interface. Governor switching requires [auto-cpufreq](https://github.com/AdnanHodzic/auto-cpufreq).
 
 ## Credits
 
-Heavily inspired by [GPU-Supergfxctl-Switch](https://github.com/chikobara/GPU-Switcher-Supergfxctl/)
+This fork is based on [EBendinelli/auto-cpufreq-switcher](https://github.com/EBendinelli/auto-cpufreq-switcher). The fork is maintained at [rasulali/auto-cpufreq-gnome](https://github.com/rasulali/auto-cpufreq-gnome).

@@ -1,10 +1,10 @@
 {
-  "name": "Auto-cpufreq Switcher",
-  "description": "Simple governor switcher Gnome-Shell-Extension for auto-cpufreq",
-  "uuid": "auto-cpufreq-switcher@ebdendinelli.github.io",
+  "name": "Auto-cpufreq GNOME",
+  "description": "Switch auto-cpufreq modes and manage supported battery charge limits",
+  "uuid": "auto-cpufreq-gnome@rasulali.github.io",
   "shell-version": [
     "48", "49", "50", "51"
   ],
-  "url": "https://github.com/EBendinelli/auto-cpufreq-switcher",
-  "version": 2.2
+  "url": "https://github.com/rasulali/auto-cpufreq-gnome",
+  "version": 1
 }
