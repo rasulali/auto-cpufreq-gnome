@@ -31,9 +31,13 @@ const AUTO_CPUFREQ_GOVERNORS = {
 
 const PRIVILEGED_HELPER = "/usr/local/libexec/cpu-governor-switcher-privileged";
 const POLKIT_RULE = "/etc/polkit-1/rules.d/49-cpu-governor-switcher.rules";
-const HELPER_VERSION_MARKER = "/usr/local/libexec/cpu-governor-switcher-helper.v4";
+const HELPER_VERSION_MARKER = "/usr/local/libexec/cpu-governor-switcher-helper.v5";
+const INSTALLED_CHARGE_HELPER = "/usr/local/libexec/cpu-governor-switcher-charge";
+const CHARGE_READY_MARKER = "/var/lib/cpu-governor-switcher/charge-ready.v5";
 const CHARGE_UDEV_RULE = "/usr/local/lib/udev/rules.d/99-cpu-governor-switcher-charge.rules";
+const LOCAL_PRIVILEGED_HELPER = "scripts/cpu-governor-switcher-privileged";
 const LOCAL_CHARGE_HELPER = "scripts/charge-threshold";
+const CHARGE_ACCESS_DENIED = 77;
 
 const RETRY_DELAY = 1000;
 const MAX_RETRIES = 3;
@@ -71,8 +75,10 @@ const GovernorToggle = GObject.registerClass(
       this._chargeApplyMonitorTimeoutId = null;
       this._chargeApplyGeneration = 0;
       this._chargeApplyStatusCheckInFlight = false;
+      this._chargeApplyFailed = false;
       this._chargeStatusKnown = false;
       this._chargeStatusError = false;
+      this._chargeAccessLost = false;
       this._chargeStatusMessage = null;
       this._chargeDraftValue = null;
       this._chargeEnabled = false;
@@ -122,26 +128,21 @@ const GovernorToggle = GObject.registerClass(
       );
     }
 
-    _executeCommand(command, onSuccess, onFailure, retryCount = 0) {
-        try {
-        let proc = Gio.Subprocess.new(
+    _executeCommand(command, onSuccess, onFailure) {
+      try {
+        const proc = Gio.Subprocess.new(
           command,
           Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_PIPE
         );
 
         proc.communicate_utf8_async(null, null, (proc, res) => {
           try {
-            let [ok, stdout, stderr] = proc.communicate_utf8_finish(res);
-            let success = false;
-            try {
-              success = proc.get_successful();
-            } catch (e) {
-              success = false;
-            }
-            if (success) {
+            const [, stdout, stderr] = proc.communicate_utf8_finish(res);
+            if (proc.get_successful()) {
               onSuccess(stdout);
             } else {
-              onFailure(stderr?.trim() || "The privileged command failed.");
+              const status = proc.get_if_exited() ? proc.get_exit_status() : null;
+              onFailure(stderr?.trim() || "The command failed.", status);
             }
           } catch (e) {
             onFailure(e.message);
@@ -261,15 +262,29 @@ const GovernorToggle = GObject.registerClass(
     }
 
     _executePrivilegedCommand(args, onSuccess, onFailure) {
-      const helperInstalled = GLib.file_test(PRIVILEGED_HELPER, GLib.FileTest.EXISTS);
-      const ruleInstalled = GLib.file_test(POLKIT_RULE, GLib.FileTest.EXISTS);
-      const helperIsCurrent = GLib.file_test(HELPER_VERSION_MARKER, GLib.FileTest.EXISTS);
-      const command = helperInstalled && ruleInstalled && helperIsCurrent
+      const command = this._privilegedHelperIsCurrent()
         ? ["pkexec", PRIVILEGED_HELPER, ...args]
-        : ["pkexec", `${this._path}/scripts/cpu-governor-switcher-privileged`, "setup", ...args];
+        : ["pkexec", `${this._path}/${LOCAL_PRIVILEGED_HELPER}`, "setup", ...args];
       this._executeCommand(command, onSuccess, (error) => {
         onFailure(error || "Administrator authentication was canceled or permission setup failed.");
       });
+    }
+
+    _privilegedHelperIsCurrent() {
+      if (!GLib.file_test(PRIVILEGED_HELPER, GLib.FileTest.IS_EXECUTABLE) ||
+          !GLib.file_test(POLKIT_RULE, GLib.FileTest.IS_REGULAR))
+        return false;
+
+      try {
+        const decoder = new TextDecoder();
+        const read = (path) => decoder.decode(GLib.file_get_contents(path)[1]);
+        const uid = Gio.Credentials.new().get_unix_user();
+        return read(HELPER_VERSION_MARKER).trim() === `${uid}` &&
+          read(PRIVILEGED_HELPER) === read(`${this._path}/${LOCAL_PRIVILEGED_HELPER}`) &&
+          read(INSTALLED_CHARGE_HELPER) === read(`${this._path}/${LOCAL_CHARGE_HELPER}`);
+      } catch {
+        return false;
+      }
     }
 
     _addChargeControls() {
@@ -331,7 +346,7 @@ const GovernorToggle = GObject.registerClass(
     }
 
     _selectChargeValue(value) {
-      if (!this._chargeStatusKnown || this._chargeCommandInFlight)
+      if (!this._chargeControlsAvailable || this._chargeCommandInFlight)
         return;
 
       this._chargeDraftValue = value;
@@ -342,16 +357,22 @@ const GovernorToggle = GObject.registerClass(
     _chargeDraftIsApplied() {
       if (this._chargeDraftValue === null)
         return true;
+      if (this._chargeAccessLost || this._chargeApplyFailed)
+        return false;
       if (this._chargeDraftValue === 100)
         return !this._chargeAppliedEnabled;
       return this._chargeAppliedEnabled && this._chargeDraftValue === this._chargeAppliedValue;
+    }
+
+    get _chargeControlsAvailable() {
+      return this._chargeStatusKnown || this._chargeAccessLost;
     }
 
     _updateChargeControls() {
       const dirty = !this._chargeDraftIsApplied();
       for (const [value, button] of this._chargeOptionButtons) {
         button.checked = value === this._chargeDraftValue;
-        button.reactive = this._chargeStatusKnown && !this._chargeCommandInFlight;
+        button.reactive = this._chargeControlsAvailable && !this._chargeCommandInFlight;
         button.can_focus = button.reactive;
       }
 
@@ -360,7 +381,7 @@ const GovernorToggle = GObject.registerClass(
       );
       this._chargeStatusItem.visible = this._chargeStatusLabel.text !== "";
 
-      this._chargeApplyButton.reactive = this._chargeStatusKnown && dirty && !this._chargeCommandInFlight;
+      this._chargeApplyButton.reactive = this._chargeControlsAvailable && dirty && !this._chargeCommandInFlight;
       this._chargeApplyButton.can_focus = this._chargeApplyButton.reactive;
       this._chargeApplyButton.opacity = this._chargeCommandInFlight || this._chargeApplyButton.reactive ? 255 : 128;
       this._chargeApplyLabel.text = this._chargeCommandInFlight ? "Applying" : "Apply";
@@ -375,7 +396,7 @@ const GovernorToggle = GObject.registerClass(
     }
 
     _applyChargeThreshold() {
-      if (!this._chargeStatusKnown || this._chargeCommandInFlight ||
+      if (!this._chargeControlsAvailable || this._chargeCommandInFlight ||
           this._chargeDraftValue === null || this._chargeDraftIsApplied())
         return;
 
@@ -393,10 +414,10 @@ const GovernorToggle = GObject.registerClass(
         (error) => {
           if (generation !== this._chargeApplyGeneration)
             return;
-          this._setChargeApplying(false);
+          this._chargeApplyFailed = true;
           this._chargeStatusMessage = "Could not apply. Try again.";
           console.warn(`Failed to apply charge threshold: ${error || "unknown error"}`);
-          this._updateChargeControls();
+          this._setChargeApplying(false);
         }
       );
     }
@@ -498,6 +519,7 @@ const GovernorToggle = GObject.registerClass(
         this._chargeApplyMonitorTimeoutId = null;
       }
       this._chargeApplyStatusCheckInFlight = false;
+      this._chargeApplyFailed = !confirmed;
 
       if (confirmed) {
         this._chargeAppliedEnabled = value < 100;
@@ -505,6 +527,7 @@ const GovernorToggle = GObject.registerClass(
           this._chargeAppliedValue = value;
           this._chargeValue = value;
         }
+        this._chargeAccessLost = false;
         this._chargeStatusError = false;
         this._chargeStatusMessage = null;
         this._setChargeEnabled(value < 100);
@@ -542,6 +565,7 @@ const GovernorToggle = GObject.registerClass(
                 ? ([50, 80].includes(value) ? value : null)
                 : 100;
             this._chargeStatusKnown = true;
+            this._chargeAccessLost = false;
             this._chargeStatusError = false;
             this._chargeStatusMessage = null;
             this._setPluggedIn(Boolean(status.plugged));
@@ -552,24 +576,53 @@ const GovernorToggle = GObject.registerClass(
             this._showChargeError(e.message);
           }
         },
-        (error) => this._showChargeError(error)
+        (error, status) => this._showChargeError(error, status)
       );
     }
 
     _executeChargeCommand(args, onSuccess, onFailure) {
-      const command = ["/bin/sh", `${this._path}/scripts/charge-threshold`, ...args];
-      if (GLib.file_test(CHARGE_UDEV_RULE, GLib.FileTest.EXISTS) &&
-          GLib.file_test(HELPER_VERSION_MARKER, GLib.FileTest.EXISTS)) {
-        this._executeCommand(command, onSuccess, onFailure);
+      const chargeHelper = ["/bin/sh", `${this._path}/${LOCAL_CHARGE_HELPER}`];
+      const command = [...chargeHelper, ...args];
+      const generation = this._chargeApplyGeneration;
+      const recover = (onRecovered) => {
+        if (generation !== this._chargeApplyGeneration)
+          return;
+
+        const recovery = this._privilegedHelperIsCurrent()
+          ? ["pkexec", PRIVILEGED_HELPER, "repair-charge"]
+          : ["pkexec", `${this._path}/${LOCAL_PRIVILEGED_HELPER}`, "setup"];
+        this._executeCommand(recovery, onRecovered, onFailure);
+      };
+      const apply = (mayRepair = true) => {
+        if (generation !== this._chargeApplyGeneration)
+          return;
+
+        this._executeCommand(command, onSuccess, (error, status) => {
+          if (mayRepair && status === CHARGE_ACCESS_DENIED)
+            recover(() => apply(false));
+          else
+            onFailure(error);
+        });
+      };
+
+      if (this._privilegedHelperIsCurrent() &&
+          GLib.file_test(CHARGE_UDEV_RULE, GLib.FileTest.IS_REGULAR) &&
+          GLib.file_test(CHARGE_READY_MARKER, GLib.FileTest.IS_REGULAR)) {
+        apply();
         return;
       }
 
-      // Install the per-user sysfs permissions once; later charge writes run
-      // as the user without pkexec.
+      // Avoid requesting setup when the battery has no charge thresholds.
+      const recoverThenApply = () => recover(() => apply());
       this._executeCommand(
-        ["pkexec", `${this._path}/scripts/cpu-governor-switcher-privileged`, "setup"],
-        () => this._executeCommand(command, onSuccess, onFailure),
-        onFailure
+        [...chargeHelper, "charge-check"],
+        recoverThenApply,
+        (error, status) => {
+          if (status === CHARGE_ACCESS_DENIED)
+            recoverThenApply();
+          else
+            onFailure(error);
+        }
       );
     }
 
@@ -600,11 +653,20 @@ const GovernorToggle = GObject.registerClass(
       );
     }
 
-    _showChargeError(error) {
+    _showChargeError(error, status) {
+      if (this._chargeCommandInFlight)
+        return;
+
       this._chargeStatusError = true;
-      this._chargeStatusMessage = this._chargeStatusKnown
-        ? "Could not refresh charge limit"
-        : null;
+      this._chargeAccessLost = status === CHARGE_ACCESS_DENIED;
+      if (this._chargeAccessLost) {
+        this._chargeStatusMessage = "Select a charge limit and apply to restore access.";
+        this._scheduleChargeRefresh();
+      } else {
+        this._chargeStatusMessage = this._chargeStatusKnown
+          ? "Could not refresh charge limit"
+          : null;
+      }
       this._updateChargeControls();
       console.warn(`Charge threshold unavailable: ${error || "permission setup or battery support is missing."}`);
     }
